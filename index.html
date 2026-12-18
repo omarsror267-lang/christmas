@@ -636,50 +636,130 @@
   window.addEventListener('orientationchange', function () { setTimeout(rebuild, 220); });
 
   // ------------------------------------------------------------------- audio
-  // The song starts by itself as soon as the page opens. Browsers block sound
-  // until the visitor interacts, so if that first attempt is refused we start
-  // the music on the very first touch / click / key / scroll anywhere instead.
+  // The song starts by itself as soon as the page opens, and loops with no gap
+  // and no click until the page is closed. Browsers refuse sound until the
+  // visitor touches something, so if that first attempt is refused the music
+  // starts on the very first touch / click / key / scroll anywhere instead.
   var audio = document.getElementById('song');
-  if (audio) {
+  var AC = window.AudioContext || window.webkitAudioContext;
+  var actx = null, abuf = null, anode = null;
+  var FIRST_EVENTS = ['touchstart', 'touchend', 'pointerdown', 'mousedown', 'click', 'keydown', 'wheel', 'scroll'];
+  var armed = true;
+
+  function disarm() {
+    if (!armed) return;
+    armed = false;
+    for (var i = 0; i < FIRST_EVENTS.length; i++) {
+      document.removeEventListener(FIRST_EVENTS[i], onFirst, true);
+      window.removeEventListener(FIRST_EVENTS[i], onFirst, true);
+    }
+  }
+
+  function isPlaying() {
+    if (actx) return actx.state === 'running' && !!anode;
+    return audio ? !audio.paused : false;
+  }
+
+  function startLoop() {
+    if (!actx || !abuf || anode) return;
+    anode = actx.createBufferSource();
+    anode.buffer = abuf;
+    anode.loop = true;
+    var gain = actx.createGain();
+    gain.gain.value = 0.85;
+    anode.connect(gain);
+    gain.connect(actx.destination);
+    try { anode.start(0); } catch (e) { anode = null; }
+  }
+
+  function elementFallback() {
+    if (!audio) return;
+    audio.loop = true;
     try { audio.volume = 0.85; } catch (e) {}
+    var p = audio.play();
+    if (p && p.catch) p.catch(function () {});
+  }
 
-    var FIRST_EVENTS = ['touchstart', 'touchend', 'pointerdown', 'mousedown', 'click', 'keydown', 'wheel', 'scroll'];
-    var armed = true;
+  function kick() {
+    if (!actx) { elementFallback(); return; }
+    if (actx.state !== 'running') {
+      var r = actx.resume();
+      if (r && r.then) r.then(function () { if (abuf) startLoop(); }, function () {});
+    }
+    if (abuf) startLoop();
+  }
 
-    function disarm() {
-      if (!armed) return;
-      armed = false;
-      for (var i = 0; i < FIRST_EVENTS.length; i++) {
-        document.removeEventListener(FIRST_EVENTS[i], onFirst, true);
-        window.removeEventListener(FIRST_EVENTS[i], onFirst, true);
+  function onFirst() {
+    if (isPlaying()) { disarm(); return; }
+    kick();
+    setTimeout(function () { if (isPlaying()) disarm(); }, 600);
+  }
+
+  for (var fe = 0; fe < FIRST_EVENTS.length; fe++) {
+    document.addEventListener(FIRST_EVENTS[fe], onFirst, { capture: true, passive: true });
+    window.addEventListener(FIRST_EVENTS[fe], onFirst, { capture: true, passive: true });
+  }
+
+  // Trim the encoder padding at both ends so the loop point has no silent gap
+  // and fades over a few milliseconds so it cannot click.
+  function trimLoop(buf) {
+    var chs = buf.numberOfChannels, sr = buf.sampleRate, data = [], c, i, k, v, a;
+    for (c = 0; c < chs; c++) data.push(buf.getChannelData(c));
+    var first = -1, last = -1;
+    for (i = 0; i < buf.length; i++) {
+      v = 0;
+      for (k = 0; k < chs; k++) { a = data[k][i]; if (a < 0) a = -a; if (a > v) v = a; }
+      if (v > 0.0015) { if (first < 0) first = i; last = i; }
+    }
+    if (first < 0) return buf;
+    var pad = Math.round(sr * 0.003);
+    var s = Math.max(0, first - pad), end = Math.min(buf.length, last + pad + 1);
+    if (s < 2 && end > buf.length - 2) return buf;
+    var out = actx.createBuffer(chs, end - s, sr);
+    var fade = Math.min(Math.round(sr * 0.005), Math.floor((end - s) / 4));
+    for (c = 0; c < chs; c++) {
+      var dst = out.getChannelData(c);
+      dst.set(data[c].subarray(s, end));
+      for (i = 0; i < fade; i++) {
+        var g = i / fade;
+        dst[i] *= g;
+        dst[dst.length - 1 - i] *= g;
       }
     }
-
-    function kick() {
-      var p = audio.play();
-      if (p && p.catch) p.catch(function () {});
-      return p;
-    }
-
-    function onFirst() {
-      if (!audio.paused) { disarm(); return; }
-      kick();
-    }
-
-    for (var e = 0; e < FIRST_EVENTS.length; e++) {
-      document.addEventListener(FIRST_EVENTS[e], onFirst, { capture: true, passive: true });
-      window.addEventListener(FIRST_EVENTS[e], onFirst, { capture: true, passive: true });
-    }
-
-    audio.addEventListener('playing', disarm);
-    audio.addEventListener('play', disarm);
-
-    kick();
-
-    document.addEventListener('visibilitychange', function () {
-      if (!document.hidden && audio.paused) kick();
-    });
+    return out;
   }
+
+  if (AC && audio) {
+    try {
+      actx = new AC();
+      var srcEl = audio.querySelector('source');
+      var src = (srcEl && srcEl.getAttribute('src')) || audio.getAttribute('src') || '';
+      var comma = src.indexOf(',');
+      if (comma > 0) {
+        var bin = atob(src.slice(comma + 1));
+        var bytes = new Uint8Array(bin.length);
+        for (var bi = 0; bi < bin.length; bi++) bytes[bi] = bin.charCodeAt(bi);
+        actx.decodeAudioData(bytes.buffer, function (decoded) {
+          abuf = trimLoop(decoded);
+          kick();
+        }, function () { actx = null; elementFallback(); });
+      } else { actx = null; }
+    } catch (err) { actx = null; }
+  }
+  if (!actx) elementFallback();
+
+  kick();
+
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) {
+      if (actx) {
+        if (actx.state !== 'running') { var rr = actx.resume(); if (rr && rr.catch) rr.catch(function () {}); }
+        if (abuf) startLoop();
+      } else if (audio && audio.paused) {
+        elementFallback();
+      }
+    }
+  });
 
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) { last = performance.now(); }
